@@ -14,7 +14,6 @@ import android.speech.tts.*;
 import android.view.*;
 import android.widget.*;
 import java.nio.ByteBuffer;
-import java.util.Locale;
 
 public class CaptureService extends Service {
     public static volatile boolean active=false;
@@ -25,8 +24,10 @@ public class CaptureService extends Service {
     private WindowManager windows; private LinearLayout panel; private TextView feedback; private TextToSpeech tts;
     private volatile boolean voiceReady=false; private boolean voiceRequested=false; private volatile boolean closing=false;
     private volatile boolean visible=true;
-    private int direction, density, width,height; private long lastFrame, armAt, deadline;
-    private int[] base, previous, latest; private int latestW,latestH; private long frameNumber, evaluatedFrame, frameAt; private int stable; private boolean armed;
+    private int direction, density, width,height; private long armAt, rebaseAt, lastMovementAt;
+    private int[] base, previous, latest; private int latestW,latestH; private boolean armed; private int ink;
+    private static final long QUIET_MS = 450;
+    private static final long REBASE_MS = 250;
     private static final String CHANNEL="drawcoach_capture";
     private final MediaProjection.Callback callback=new MediaProjection.Callback(){
         @Override public void onStop(){main.post(()->stopSelf());}
@@ -55,7 +56,7 @@ public class CaptureService extends Service {
             int[] size=scaled(width,height);width=size[0];height=size[1];reader=makeReader(width,height);
             display=projection.createVirtualDisplay("DrawCoachLocal",width,height,density,DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,reader.getSurface(),null,worker);
             if(display==null)throw new IllegalStateException("virtual display missing");
-            createPanel();if(voiceRequested)initVoice();active=true;worker.post(tick);
+            createPanel();if(voiceRequested)initVoice();active=true;
         }catch(RuntimeException e){fail("启动失败："+e.getClass().getSimpleName());}
         return START_NOT_STICKY;
     }
@@ -69,36 +70,106 @@ public class CaptureService extends Service {
         Spinner modes=new Spinner(this);modes.setBackgroundColor(Color.WHITE);modes.setAdapter(new ArrayAdapter<>(this,android.R.layout.simple_spinner_dropdown_item,CoachSession.MODES));modes.setSelection(coach.mode());modes.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener(){public void onNothingSelected(AdapterView<?> a){}public void onItemSelected(AdapterView<?> a,View v,int pos,long id){worker.post(()->coach.mode(pos));}});panel.addView(modes);
         answers=new LinearLayout(this);answers.setVisibility(View.GONE);
         String[] choices={"稳定","弯曲","方向"};for(int k=0;k<3;k++){final int guess=k;Button a=new Button(this);a.setText(choices[k]);a.setTextSize(11);a.setOnClickListener(v->worker.post(()->{if(!coach.waiting())return;String text=coach.answer(guess);getSharedPreferences("coach",MODE_PRIVATE).edit().putInt("seen_"+direction,coach.observations()).putInt("matched_"+direction,coach.matches()).apply();main.post(()->answers.setVisibility(View.GONE));say(text+"\n"+coach.recommendation(),true);}));answers.addView(a,new LinearLayout.LayoutParams(0,dp(44),1));}panel.addView(answers);
-        LinearLayout row=new LinearLayout(this);Button arm=new Button(this);arm.setText("准备");arm.setTextSize(12);arm.setAllCaps(false);arm.setOnClickListener(v->{if(worker!=null)worker.post(()->{reset();coach.cancel();main.post(()->answers.setVisibility(View.GONE));if(!visible){say("请先打开 Krita。",false);return;}armAt=SystemClock.elapsedRealtime()+1000;deadline=armAt+30000;say("1 秒后开始，请保持画面不动。",false);});});row.addView(arm,new LinearLayout.LayoutParams(0,dp(44),1));
+        LinearLayout row=new LinearLayout(this);Button arm=new Button(this);arm.setText("准备");arm.setTextSize(12);arm.setAllCaps(false);arm.setOnClickListener(v->{if(worker!=null)worker.post(()->{reset();coach.cancel();main.post(()->answers.setVisibility(View.GONE));if(!visible){say("请先打开 Krita。",false);return;}armAt=SystemClock.elapsedRealtime();say("正在读取 Krita 画面…",false);evaluate();});});row.addView(arm,new LinearLayout.LayoutParams(0,dp(44),1));
         Button stop=new Button(this);stop.setText("停止");stop.setTextSize(12);stop.setOnClickListener(v->stopSelf());row.addView(stop,new LinearLayout.LayoutParams(0,dp(44),1));panel.addView(row);
         WindowManager.LayoutParams p=new WindowManager.LayoutParams(dp(280),WindowManager.LayoutParams.WRAP_CONTENT,WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE|WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,PixelFormat.TRANSLUCENT);p.gravity=Gravity.TOP|Gravity.END;p.x=dp(8);p.y=dp(24);heading.setText("DrawCoach · 拖动标题移动");heading.setOnTouchListener(new View.OnTouchListener(){int px,py;float sx,sy;public boolean onTouch(View v,android.view.MotionEvent e){if(e.getAction()==MotionEvent.ACTION_DOWN){px=p.x;py=p.y;sx=e.getRawX();sy=e.getRawY();return true;}if(e.getAction()==MotionEvent.ACTION_MOVE){p.x=px-(int)(e.getRawX()-sx);p.y=Math.max(0,py+(int)(e.getRawY()-sy));windows.updateViewLayout(panel,p);return true;}return true;}});windows.addView(panel,p);
     }
     private void initVoice(){tts=new TextToSpeech(this,status->{if(status!=TextToSpeech.SUCCESS||tts==null)return;try{for(Voice v:tts.getVoices())if(v.getLocale().getLanguage().equals("zh")&&!v.isNetworkConnectionRequired()){voiceReady=tts.setVoice(v)==TextToSpeech.SUCCESS;break;}if(!voiceReady)say("没有可用的离线中文语音，继续使用文字提示。",false);}catch(RuntimeException ignored){}});}
     private void say(String s,boolean speak){main.post(()->{if(closing)return;if(feedback!=null)feedback.setText(s);if(speak&&voiceReady&&tts!=null)tts.speak(s,TextToSpeech.QUEUE_FLUSH,null,"feedback");});}
     private void fail(String s){main.post(()->{Toast.makeText(this,s,Toast.LENGTH_LONG).show();stopSelf();});}
-    private void reset(){if(coach!=null)coach.cancel();main.post(()->{if(answers!=null)answers.setVisibility(View.GONE);});base=null;previous=null;stable=0;armed=false;armAt=0;deadline=0;}
+    private void reset(){if(coach!=null)coach.cancel();main.post(()->{if(answers!=null)answers.setVisibility(View.GONE);});base=null;previous=null;ink=0;armed=false;armAt=0;rebaseAt=0;worker.removeCallbacks(tick);}
     private void onFrame(ImageReader source){
         try(Image image=source.acquireLatestImage()){
-            if(image==null||source!=reader||!visible||closing)return;long now=SystemClock.elapsedRealtime();if(now-lastFrame<350)return;lastFrame=now;
+            if(image==null||source!=reader||!visible||closing)return;
             int w=image.getWidth(),h=image.getHeight();int x0=w/5,y0=h/4,rw=w-2*x0,rh=h-2*y0;if(rw<20||rh<20)return;
             Image.Plane plane=image.getPlanes()[0];ByteBuffer b=plane.getBuffer();int rs=plane.getRowStride(),ps=plane.getPixelStride();if(ps<3)return;int[] frame=new int[rw*rh];
             for(int y=0;y<rh;y++)for(int x=0;x<rw;x++){int at=(y+y0)*rs+(x+x0)*ps;int r=b.get(at)&255,g=b.get(at+1)&255,bl=b.get(at+2)&255;frame[y*rw+x]=(77*r+150*g+29*bl)>>8;}
-            latest=frame;latestW=rw;latestH=rh;frameAt=now;frameNumber++;
+            latest=frame;latestW=rw;latestH=rh;
+            evaluate();
         }catch(RuntimeException e){latest=null;reset();say("无法读取当前画面，请重新准备。",false);}
     }
-    private final Runnable tick=new Runnable(){@Override public void run(){try{evaluate();}catch(RuntimeException e){reset();say("分析失败，请重新准备。",false);}finally{if(!closing&&worker!=null)worker.postDelayed(this,400);}}};
-    private void evaluate(){
-            if(!visible||(armAt==0&&!armed))return;long now=SystemClock.elapsedRealtime();
-            if(now>deadline){reset();say("本轮超时，请点击准备再试。",false);return;}
-            if(now<armAt||latest==null)return;
-            if(now-frameAt>2000){reset();say("画面已暂停，请返回 Krita 后重新准备。",false);return;}
-            if(frameNumber==evaluatedFrame)return;evaluatedFrame=frameNumber;int[] frame=latest;int rw=latestW,rh=latestH;
-            if(!armed){base=frame;previous=frame;armed=true;armAt=0;stable=0;say("开始：在画面中央画一条黑色细线，停笔等待。",true);return;}
-            if(frame.length!=base.length){reset();say("画面变化，请重新准备。",false);return;}
-            int changed=LineAnalyzer.change(base,frame);if(changed>frame.length*.12){reset();say("画面变化过大，请固定画布后重试。",false);return;}
-            int ink=LineAnalyzer.inkCount(base,frame);int movement=LineAnalyzer.change(previous,frame);previous=frame;
-            if(ink>=35&&movement<=Math.max(3,(int)(ink*.015)))stable++;else stable=0;
-            if(stable>=3){LineAnalyzer.Result result=LineAnalyzer.analyze(base,frame,rw,rh,direction);reset();String msg=result.message;if(result.valid){msg=coach.begin(result,direction);main.post(()->answers.setVisibility(View.VISIBLE));}say(msg,true);}
+    private final Runnable tick = () -> {
+        try {
+            evaluate();
+        } catch (RuntimeException e) {
+            reset();
+            say("分析失败，请重新准备。", false);
+        }
+    };
+
+    private void schedule(long delay) {
+        worker.removeCallbacks(tick);
+        worker.postDelayed(tick, delay);
+    }
+
+    private void evaluate() {
+        if (closing || !visible || (!armed && armAt == 0)) return;
+        long now = SystemClock.elapsedRealtime();
+        if (!armed) {
+            if (latest == null) {
+                long remaining = 3000 - (now - armAt);
+                if (remaining > 0) {
+                    schedule(remaining);
+                } else {
+                    reset();
+                    say("没有收到 Krita 画面。请停止观察，重新授权并选择 Krita。", false);
+                }
+                return;
+            }
+            setBaseline(now);
+            armed = true;
+            armAt = 0;
+            say("开始观察。在画面中央画线，停笔后自动分析。", false);
+            return;
+        }
+
+        if (latest != previous) {
+            int movement = latest.length == previous.length
+                    ? LineAnalyzer.change(previous, latest) : latest.length;
+            int changed = latest.length == base.length
+                    ? LineAnalyzer.change(base, latest) : latest.length;
+            previous = latest;
+            if (rebaseAt != 0 || changed > latest.length * .12) {
+                if (rebaseAt == 0 || movement > 3) rebaseAt = now + REBASE_MS;
+            } else {
+                int nextInk = LineAnalyzer.inkCount(base, latest);
+                if ((ink < 35 && nextInk >= 35) || movement > Math.max(3, nextInk * .015)) {
+                    lastMovementAt = now;
+                }
+                ink = nextInk;
+            }
+        }
+        if (rebaseAt != 0) {
+            if (now < rebaseAt) schedule(rebaseAt - now);
+            else setBaseline(now);
+            return;
+        }
+        if (ink < 35) {
+            worker.removeCallbacks(tick);
+            return;
+        }
+        long remaining = QUIET_MS - (now - lastMovementAt);
+        if (remaining > 0) {
+            schedule(remaining);
+            return;
+        }
+        LineAnalyzer.Result result = LineAnalyzer.analyze(base, latest, latestW, latestH, direction);
+        setBaseline(now);
+        if (!result.valid) {
+            if (!coach.waiting()) say(result.message, false);
+            return;
+        }
+        String message = coach.begin(result, direction);
+        main.post(() -> answers.setVisibility(View.VISIBLE));
+        say(message, true);
+    }
+
+    private void setBaseline(long now) {
+        worker.removeCallbacks(tick);
+        base = previous = latest;
+        lastMovementAt = now;
+        rebaseAt = 0;
+        ink = 0;
     }
     @Override public void onDestroy(){closing=true;active=false;if(panel!=null&&windows!=null)try{windows.removeView(panel);}catch(RuntimeException ignored){}if(tts!=null){tts.stop();tts.shutdown();}if(worker!=null){worker.removeCallbacksAndMessages(null);worker.post(()->{if(display!=null){display.release();display=null;}if(reader!=null){reader.close();reader=null;}latest=null;reset();thread.quitSafely();});}if(projection!=null){projection.unregisterCallback(callback);projection.stop();}stopForeground(STOP_FOREGROUND_REMOVE);super.onDestroy();}
 }
